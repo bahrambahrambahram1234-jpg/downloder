@@ -37,7 +37,7 @@ def allowed_runtime(exe,argv):
 
 def diagnostics():
     from importlib.metadata import version,PackageNotFoundError
-    lines=['نسخه ۱۲ • بررسی نصب']
+    lines=['نسخه ۱۲.۱ • بررسی نصب']
     for name in ('yt-dlp','yt-dlp-ejs','deno'):
         try:
             lines.append(name+' '+version(name))
@@ -323,6 +323,10 @@ def album_info(page,target,choice):
         raise Problem('آلبوم تغییر کرده. لینک رو دوباره بفرست.')
     return {'formats':list(parser.clips[key].values())},'clip/'+key+'/',quality
 
+def http_status(msg):
+    m=re.search(r'(?i)(?:\bhttp(?: error| status(?: code)?|/\d(?:\.\d)?)?[: ]+|\bstatus(?: code)?[:= ]+|^)(401|403|429)\b',msg.strip())
+    return m[1] if m else None
+
 def page_error(url,msg):
     host=urlsplit(url).hostname or ''
     if host=='youtu.be' or host=='youtube.com' or host.endswith('.youtube.com'):
@@ -332,18 +336,22 @@ def page_error(url,msg):
             return 'YouTube • سایت ورود یا تأیید سن می‌خواد. ربات فقط به ویدیوهای قابل دریافت بدون ورود دسترسی داره.'
         if 'javascript runtime' in msg or 'challenge solving' in msg:
             return 'YouTube • اجرای جاوااسکریپت مورد نیاز روی هاست در دسترس نیست.'
-    if '429' in msg:
+    if http_status(msg)=='429':
         return 'سایت تعداد درخواست‌ها رو محدود کرده (HTTP 429). بعداً امتحان کن.'
-    if '403' in msg:
-        return 'سایت دسترسی هاست رو رد کرد (HTTP 403).'
+    if http_status(msg)=='403':
+        return 'سایت درخواست رو رد کرد (HTTP 403).'
     return None
 
 def public_player(markup,base):
     # Read structured public video sources without running player code.
     formats={}
-    for m in re.finditer(r'window\.initials\s*=\s*|<script[^>]+application/ld\+json[^>]*>\s*',markup,re.I):
+    for m in re.finditer(r'window\.initials\s*=\s*|<script[^>]+(?:application/ld\+json|id=["\x27](?:__NEXT_DATA__|initials|player-data)["\x27])[^>]*>\s*',markup,re.I):
         try:
-            data,_=json.JSONDecoder().raw_decode(markup,m.end())
+            start=m.end()
+            wrapped=markup.startswith('JSON.parse(',start)
+            data,_=json.JSONDecoder().raw_decode(markup,start+11 if wrapped else start)
+            if wrapped and isinstance(data,str):
+                data=json.loads(data)
         except (ValueError,RecursionError):
             continue
         stack=[(data,'')]
@@ -361,10 +369,13 @@ def public_player(markup,base):
                     elif isinstance(v,str) and (k in ('contentUrl','videoUrl','src','fallback') or
                         (k=='url' and label) or re.fullmatch(r'\d{3,4}p',k)):
                         src=urljoin(base,v)
-                        if classify(src) not in ('mp4','webm'):
+                        ext=classify(src)
+                        if ext=='social' and (obj.get('type')=='video/mp4' or obj.get('mimeType')=='video/mp4'):
+                            ext='mp4'
+                        if ext not in ('mp4','webm'):
                             continue
                         h=re.search(r'\d{3,4}',label or k)
-                        formats[src]=dict(url=src,protocol='https',ext=classify(src),height=int(h[0]) if h else None,
+                        formats[src]=dict(url=src,protocol='https',ext=ext,height=int(h[0]) if h else None,
                                           http_headers={'Referer':base})
     return list(formats.values())[:24]
 
@@ -522,16 +533,17 @@ def page_info(y,url):
         reason=page_error(url,msg)
         if reason:
             raise Problem('دریافت صفحه یا اطلاعات پخش • '+reason)
-        if any(reason in msg for reason in ('drm','403','401','429','private','login','sign in','age verification','removed','paid','geo restricted')):
+        if http_status(msg) or any(reason in msg for reason in ('drm','private','login','sign in','age verification','removed','paid','geo restricted')):
             raise
         if not any(reason in msg for reason in ('unsupported url','no video','unable to extract','no formats','requested format','no playable')):
             raise
+        stage=next((code for phrase,code in [('unsupported url','URL'),('requested format','FORMAT'),('no formats','EMPTY'),('unable to extract','PARSE')] if phrase in msg),'VIDEO')
         from yt_dlp.extractor import gen_extractor_classes
         if any(c.ie_key()!='Generic' and c.suitable(url) for c in gen_extractor_classes()):
             try:
                 return y.extract_info(url,download=False,ie_key='Generic')
             except yt_dlp.utils.DownloadError as secondary:
-                if any(t in str(secondary).lower() for t in ('403','401','429','drm','login','private','verification')):
+                if http_status(str(secondary)) or any(t in str(secondary).lower() for t in ('drm','login','private','verification')):
                     raise
         # Look only for public player sources, without executing page scripts.
         with requests.get(url,stream=True,timeout=(6,12)) as r:
@@ -547,6 +559,8 @@ def page_info(y,url):
         markup=page.decode('utf8','replace')
         if re.search(r'<title[^>]*>\s*(just a moment|access denied|verify your age|human verification)',markup,re.I):
             raise Problem('سایت به جای ویدیو، صفحهٔ محدودیت یا تأیید نشون داد.')
+        if re.search(r'(?i)(?:<title[^>]*>[^<]{0,60}(?:captcha|age verification|sign in|blocked)|id=["\x27](?:videoClosed|challenge-form)["\x27])',markup):
+            raise Problem('صفحهٔ تأیید، ورود یا ویدیوی بسته دریافت شد. [PAGE-GATE]')
         sources=public_player(markup,base)
         if sources:
             return {'formats':sources}
@@ -555,6 +569,7 @@ def page_info(y,url):
             return embedded
         markup=html.unescape(page.decode('utf8','replace')).replace(r'\/','/').replace(r'\u002F','/').replace(r'\u0026','&')
         pattern=r"""(?ix)(?:["']?\b(?:contentUrl|video_url|video_alt_url\d*|videoUrl|file|src|videoSrc|source|url|(?:360|480|720|1080|1440|2160)p)["']?\s*[:=]\s*|property=["']og:video(?::url|:secure_url)?["']\s+content=)["']([^"'<>\s]{1,3500}?\.(?:mp4|webm|m3u8)(?:\?[^"'<>\s]*)?)["']"""
+        manifest_error=False
         formats=[]
         seen=set()
         for m in re.finditer(pattern,markup):
@@ -568,14 +583,26 @@ def page_info(y,url):
                 if len(seen)<=3:
                     try:
                         return y.extract_info(src,download=False,ie_key='Generic')
-                    except yt_dlp.utils.DownloadError:
+                    except yt_dlp.utils.DownloadError as failure:
+                        detail=page_error(src,str(failure).lower())
+                        if detail:
+                            raise Problem('فهرست پخش • '+detail)
+                        manifest_error=True
                         continue
                 continue
             h=re.search(r'(?<!\d)(240|360|480|540|720|1080|1440|2160)p?\b',m[0],re.I)
             formats.append(dict(url=src,protocol='https',ext=classify(src),height=int(h[1]) if h else None,
                                 http_headers={'Referer':base}))
         if not formats:
-            raise Problem('پخش‌کننده لینک عمومی قابل تشخیص نداد. لینک مستقیم فایل رو بفرست.')
+            if manifest_error:
+                raise Problem('فهرست پخش پیدا شد ولی قابل خواندن نبود. [HLS]')
+            if len(page)>=3000000:
+                code='LIMIT'
+            elif re.search(r'window\.initials|xplayerSettings|player-data|__NEXT_DATA__|<video',markup,re.I):
+                code='PLAYER'
+            else:
+                code='NO-PLAYER'
+            raise Problem(f'لینک عمومی ویدیو پیدا نشد. [{stage}/{code}]')
         return {'formats':formats}
 
 def input_args(p):
@@ -898,7 +925,7 @@ def handle(update):
     if cb:
         return ui('answerCallbackQuery',callback_query_id=cb['id'],text=click(uid,cb))
     if text in ('/start','/help'):
-        return tell(uid,'نسخه ۱۲\n'+HELP)
+        return tell(uid,'نسخه ۱۲.۱\n'+HELP)
     if text=='/check':
         return tell(uid,diagnostics())
     if text=='/cancel':
@@ -961,7 +988,7 @@ def poll():
                 time.sleep(12)
 
 if __name__=='__main__':
-    print('SkyHost V12 worker starting',flush=True)
+    print('SkyHost V12.1 worker starting',flush=True)
     if not OWNER:
         print('OWNER_ID missing: only /start and /id available',flush=True)
     threading.Thread(target=consume,daemon=True).start()
