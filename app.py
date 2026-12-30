@@ -118,16 +118,16 @@ def size(f):
 
 def choices(formats,mux):
     usable=[f for f in formats if not f.get('has_drm') and f.get('protocol') in ('https','http','m3u8_native','m3u8') and size(f)<=LIMIT]
-    audios=[a for a in reversed(usable) if a.get('vcodec')=='none' and a.get('acodec')!='none' and a['protocol']=='https']
+    audios=[a for a in reversed(usable) if a.get('vcodec')=='none' and a.get('acodec')!='none' ]
     pairs=[]
     for v in usable:
         if v.get('vcodec')=='none':
             continue
-        if v.get('acodec')!='none':
+        if v.get('acodec')!='none' and (v.get('acodec') or not audios):
             pairs.append([v])
         elif not any(f.get('acodec')!='none' for f in formats):
             pairs.append([v])
-        elif mux and v['protocol']=='https':
+        elif mux:
             a=next((x for x in audios if size(x)+size(v)<=LIMIT-100000),None)
             if a:
                 pairs.append([v,a])
@@ -199,7 +199,19 @@ def fetch(url,folder,choice):
             return photo_options(direct(url,kind,folder),choice)
         if kind in VIDEOS and not choice:
             return {'menu':{'source':'کیفیت اصلی'},'title':'🎬 فایل مستقیم فقط یک نسخه داره.'}
-        return direct(url,kind,folder)
+        path=direct(url,kind,folder)
+        if kind=='mp4':
+            codec=audio_codec(path)
+            if not codec:
+                return path.rename(path.with_name('silent.mp4'))
+            if codec!='aac':
+                space(folder,path.stat().st_size)
+                out=Path(folder)/'compatible.mp4'
+                mux_local([path],out)
+                if not audio_codec(out):
+                    raise Problem('تبدیل صدای این فایل ناموفق بود.')
+                return out
+        return path
     if urlsplit(url).hostname=='pin.it':
         url=pin_url(url)
     host=urlsplit(url).hostname
@@ -216,7 +228,7 @@ def fetch(url,folder,choice):
         enable_file_urls=False,proxy="",format='bv*')
     with yt_dlp.YoutubeDL(options) as y:
         try:
-            info=y.extract_info(url,download=False)
+            info=page_info(y,url)
         except yt_dlp.utils.DownloadError:
             if photo:
                 return photo_options(pin_image(url,folder),choice)
@@ -237,7 +249,10 @@ def fetch(url,folder,choice):
             return {'menu':{k:v[0] for k,v in found.items()},'title':'🎬 کیفیت رو انتخاب کن. فایل بالای ۴۵ مگابایت چندقسمتی فرستاده می‌شه.'}
         if choice not in found:
             raise Problem('این کیفیت دیگه در دسترس نیست. لینک رو مجدد بفرست.')
-        for pair in [found[choice][1]]:
+        candidates=[pair for pair in pairs if choice in video_options([pair])]
+        candidates.sort(key=lambda pair: not (len(pair)==2 or pair[0].get('acodec')))
+        missing_audio=False
+        for pair in candidates[:4]:
             space(folder,sum(map(size,pair))*len(pair))
             for p in Path(folder).iterdir():
                 if p.is_file():
@@ -255,23 +270,97 @@ def fetch(url,folder,choice):
                 if sum(p.stat().st_size for p in paths)>LIMIT:
                     continue
                 if len(paths)==1:
-                    return paths[0]
+                    if pair[0].get('acodec')=='none':
+                        return paths[0]  # explicitly labelled silent
+                    codec=audio_codec(paths[0])
+                    if not codec:
+                        missing_audio=True
+                        continue
+                    if codec=='aac' and paths[0].suffix=='.mp4' and not pair[0]['protocol'].startswith('m3u8'):
+                        return paths[0]
                 out=Path(folder)/'clip.mp4'
                 space(folder,sum(p.stat().st_size for p in paths))
                 mux_local(paths,out)
-                if out.exists() and 0<out.stat().st_size<=LIMIT:
+                if out.exists() and 0<out.stat().st_size<=LIMIT and audio_codec(out):
                     return out
-            except (TooBig,subprocess.CalledProcessError,subprocess.TimeoutExpired):
+            except (yt_dlp.utils.DownloadError,TooBig,subprocess.CalledProcessError,subprocess.TimeoutExpired):
                 continue
-        raise Problem('نسخه قابل ارسال با صدا تا ۳ گیگابایت پیدا نشد.')
+        if missing_audio:
+            raise Problem('صدای این کیفیت قابل دریافت نبود. کیفیت دیگه‌ای رو امتحان کن.')
+        raise Problem('دریافت یا ترکیب صدا و تصویر ناموفق بود. کیفیت دیگه‌ای رو امتحان کن.')
 
 FF=None
+def page_info(y,url):
+    import html,yt_dlp
+    try:
+        return y.extract_info(url,download=False)
+    except yt_dlp.utils.DownloadError as err:
+        msg=str(err).lower()
+        if any(reason in msg for reason in ('drm','403','401','429','private','login','sign in','age verification','removed','paid','geo restricted')):
+            raise
+        if not any(reason in msg for reason in ('unsupported url','no video','unable to extract','no formats','requested format','no playable')):
+            raise
+        from yt_dlp.extractor import gen_extractor_classes
+        if any(c.ie_key()!='Generic' and c.suitable(url) for c in gen_extractor_classes()):
+            try:
+                return y.extract_info(url,download=False,ie_key='Generic')
+            except yt_dlp.utils.DownloadError as secondary:
+                if any(t in str(secondary).lower() for t in ('403','401','429','drm','login','private','verification')):
+                    raise
+        # Look only for public player sources, without executing page scripts.
+        with requests.get(url,stream=True,timeout=(6,12)) as r:
+            r.raise_for_status()
+            if 'text/html' not in r.headers.get('Content-Type','').lower():
+                raise Problem('صفحهٔ ویدیو پیدا نشد.')
+            page=bytearray()
+            for chunk in r.iter_content(65536):
+                page.extend(chunk)
+                if len(page)>=3000000:
+                    break
+            base=r.url
+        markup=html.unescape(page.decode('utf8','replace')).replace(r'\/','/').replace(r'\u002F','/').replace(r'\u0026','&')
+        pattern=r"""(?ix)(?:["']?\b(?:contentUrl|video_url|video_alt_url\d*|videoUrl|file|src|videoSrc|source|url|(?:360|480|720|1080|1440|2160)p)["']?\s*[:=]\s*|property=["']og:video(?::url|:secure_url)?["']\s+content=)["']([^"'<>\s]{1,3500}?\.(?:mp4|webm|m3u8)(?:\?[^"'<>\s]*)?)["']"""
+        formats=[]
+        seen=set()
+        for m in re.finditer(pattern,markup):
+            src=urljoin(base,m[1])
+            if not classify(src) or src in seen or re.search(r'/(?:ads?|previews?|trailers?)/',src,re.I):
+                continue
+            seen.add(src)
+            if len(seen)>24:
+                break
+            if urlsplit(src).path.lower().endswith('.m3u8'):
+                if len(seen)<=3:
+                    try:
+                        return y.extract_info(src,download=False,ie_key='Generic')
+                    except yt_dlp.utils.DownloadError:
+                        continue
+                continue
+            h=re.search(r'(?<!\d)(240|360|480|540|720|1080|1440|2160)p?\b',m[0],re.I)
+            formats.append(dict(url=src,protocol='https',ext=classify(src),height=int(h[1]) if h else None,
+                                http_headers={'Referer':base}))
+        if not formats:
+            raise Problem('پخش‌کننده لینک عمومی قابل تشخیص نداد. لینک مستقیم فایل رو بفرست.')
+        return {'formats':formats}
+
+def input_args(p):
+    return ['-protocol_whitelist','file','-format_whitelist','mov,matroska,webm,aac,mp3,ogg,mpegts,flv,mpeg,avi','-i',str(p)]
+
+def audio_codec(p):
+    if not FF:
+        raise Problem('برای بررسی صدا نصب FFmpeg رو چک کن.')
+    result=subprocess.run([FF,'-nostdin','-hide_banner',*input_args(p),'-map','0:a:0','-frames:a','1','-f','null','-'],
+                          stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=45)
+    codec=re.search(rb'Stream #0:\d+[^\n]*?Audio: (\w+)',result.stderr)
+    return codec[1].decode() if codec and result.returncode==0 else None
+
 def mux_local(paths,out):
-    args=[FF,'-nostdin','-loglevel','error']
+    args=[FF,'-nostdin','-loglevel','error','-y']
     for p in paths:
-        args.extend(['-protocol_whitelist','file','-format_whitelist','mov,matroska,webm,aac,mp3,ogg','-i',str(p)])
-    subprocess.run(args+['-map','0:v:0','-map','1:a:0','-c','copy',str(out)],
-                   check=True,timeout=240,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        args.extend(input_args(p))
+    audio=['-c:a','copy'] if audio_codec(paths[-1])=='aac' else ['-c:a','aac','-b:a','192k','-threads','1']
+    subprocess.run(args+['-map','0:v:0','-map',f'{len(paths)-1}:a:0','-c:v','copy',*audio,str(out)],
+                   check=True,timeout=1200,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
 def worker():
     global FF
@@ -310,7 +399,7 @@ load_dotenv(Path(__file__).with_name('.env'), interpolate=False)
 TOKEN = os.getenv('BOT_TOKEN', '').strip()
 OWNER = os.getenv('OWNER_ID', '').strip()
 import time
-status = {"connection":"starting","version":8}
+status = {"connection":"starting","version":9}
 child=None
 cache={}
 session=requests.Session()
@@ -484,6 +573,8 @@ def process(job):
         if isinstance(result,dict):
             show_menu(job,result)
             return
+        if result.name=='silent.mp4':
+            tell(uid,'تو فایل مستقیم صدای قابل پخش پیدا نشد. برای انتخاب نسخهٔ صدادار، لینک صفحهٔ پست رو بفرست.')
         upload(job,result)
         update_note(job,f'✅ ارسال شد • {result.stat().st_size/1e6:.1f} MB',True)
 
@@ -560,7 +651,7 @@ def handle(update):
     if cb:
         return ui('answerCallbackQuery',callback_query_id=cb['id'],text=click(uid,cb))
     if text in ('/start','/help'):
-        return tell(uid,'نسخه ۸\n'+HELP)
+        return tell(uid,'نسخه ۹\n'+HELP)
     if text=='/cancel':
         return tell(uid,stop(uid))
     if text=='/clear':
@@ -621,7 +712,7 @@ def poll():
                 time.sleep(12)
 
 if __name__=='__main__':
-    print('SkyHost V8 worker starting',flush=True)
+    print('SkyHost V9 worker starting',flush=True)
     if not OWNER:
         print('OWNER_ID missing: only /start and /id available',flush=True)
     threading.Thread(target=consume,daemon=True).start()
