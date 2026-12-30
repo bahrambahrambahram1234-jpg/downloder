@@ -26,6 +26,77 @@ def classify(url):
     except ValueError:
         return None
 
+from html.parser import HTMLParser
+DENO=shutil.which('deno') or shutil.which('deno',path=str(Path(sys.executable).parent))
+def allowed_runtime(exe,argv):
+    if not DENO or exe!=DENO:
+        return False
+    flags={'--ext=js','--no-code-cache','--no-prompt','--no-remote','--no-lock','--node-modules-dir=none','--no-config','--no-npm','--cached-only'}
+    return list(argv[1:])==['--version'] or (argv[1:2]==['run'] and argv[-1]=='-' and
+        {'--no-prompt','--no-remote','--no-config','--cached-only'} <= set(argv[2:-1]) <= flags)
+
+def diagnostics():
+    from importlib.metadata import version,PackageNotFoundError
+    lines=['نسخه ۱۲ • بررسی نصب']
+    for name in ('yt-dlp','yt-dlp-ejs','deno'):
+        try:
+            lines.append(name+' '+version(name))
+        except PackageNotFoundError:
+            lines.append(name+' نصب نیست')
+    try:
+        ok=DENO and subprocess.run([DENO,'--version'],capture_output=True,timeout=6).returncode==0
+    except (OSError,subprocess.TimeoutExpired):
+        ok=False
+    lines.append('اجرای Deno '+('✅' if ok else '❌'))
+    return '\n'.join(lines)
+
+class Embedded(HTMLParser):
+    def __init__(self,base):
+        super().__init__()
+        self.base=base
+        self.links={}
+    def handle_starttag(self,tag,attrs):
+        d=dict(attrs)
+        raw=None
+        if tag=='meta' and (d.get('property') or d.get('name') or d.get('itemprop') or '').lower() in ('og:video','og:video:url','og:video:secure_url','twitter:player:stream','contenturl','embedurl'):
+            raw=d.get('content')
+        elif tag in ('video','source','iframe'):
+            raw=d.get('data-lazy-src') or d.get('data-src') or d.get('data-video-src') or d.get('src')
+        elif tag=='link' and d.get('as')=='video':
+            raw=d.get('href')
+        if not raw or len(self.links)>=20:
+            return
+        link=urljoin(self.base,raw.strip())
+        if link==self.base or not classify(link) or re.search(r'/(ads?|previews?|trailers?)/',link,re.I):
+            return
+        h=re.search(r'\d{3,4}',str(d.get('height') or d.get('label') or d.get('data-res') or ''))
+        self.links[link]=int(h[0]) if h else None
+
+def embedded_info(y,markup,base):
+    import yt_dlp
+    from yt_dlp.extractor import gen_extractor_classes
+    parser=Embedded(base)
+    parser.feed(markup)
+    fmts=[]
+    embeds=[]
+    for link,height in parser.links.items():
+        ext=classify(link)
+        if ext in ('mp4','webm','mov','m4v'):
+            fmts.append(dict(url=link,height=height,ext=ext,protocol='https',http_headers={'Referer':base}))
+        elif urlsplit(link).path.lower().endswith(('.m3u8','.mpd')) or any(c.ie_key()!='Generic' and c.suitable(link) for c in gen_extractor_classes()):
+            embeds.append(link)
+    if fmts:
+        return {'formats':fmts}
+    if len(embeds)==1:
+        try:
+            return y.extract_info(embeds[0],download=False)
+        except yt_dlp.utils.DownloadError as exc:
+            detail=page_error(embeds[0],str(exc).lower())
+            if detail:
+                raise Problem('پخش‌کننده • '+detail)
+            raise
+
+
 class Problem(Exception):
     pass
 
@@ -53,7 +124,7 @@ def protect():
                 public(addr[0])
             except ValueError:
                 raise OSError('unresolved address')
-        elif event=='subprocess.Popen' and not (FF and args[0]==FF and '-format_whitelist' in args[1]):
+        elif event=='subprocess.Popen' and not allowed_runtime(args[0],args[1]) and not (FF and args[0]==FF and '-format_whitelist' in args[1]):
             raise OSError('external tools disabled')
     sys.addaudithook(audit)
 
@@ -192,7 +263,6 @@ def space(folder,n):
     if shutil.disk_usage(folder).free < n+64_000_000:
         raise Problem('فضای موقت هاست کافی نیست؛ کیفیت پایین‌تر رو انتخاب کن.')
 
-from html.parser import HTMLParser
 
 def erome_target(url):
     u=urlsplit(url)
@@ -209,21 +279,24 @@ class Album(HTMLParser):
         super().__init__()
         self.base,self.target,self.clips=base,target,{}
     def handle_starttag(self,tag,attrs):
-        if tag not in ('video','source'):
+        if tag not in ('video','source','img'):
             return
         d=dict(attrs)
         raw=d.get('data-src') or d.get('src')
         if not raw:
             return
         src=urljoin(self.base,raw)
-        if classify(src)!='mp4' or not urlsplit(src).hostname.endswith('.erome.com'):
+        ext=classify(src)
+        if tag=='img' and ext!='gif':
+            return
+        if ext not in ('mp4','webm','gif') or not urlsplit(src).hostname.endswith('.erome.com'):
             return
         name=Path(urlsplit(src).path).stem
         key=re.sub(r'_\d+p$','',name)
         if self.target and self.target!=key:
             return
         height=re.search(r'(\d{3,4})p',name+' '+(d.get('label') or ''))
-        self.clips.setdefault(key,{})[src]=dict(url=src,ext='mp4',protocol='https',
+        self.clips.setdefault(key,{})[src]=dict(url=src,ext=ext,protocol='https',
             height=int(height[1]) if height else None,http_headers={'Referer':self.base})
 
 def album_info(page,target,choice):
@@ -312,6 +385,8 @@ def fetch(url,folder,choice,blocked=None):
         if kind=='mp4':
             codec=audio_codec(path)
             if not codec:
+                if not confirmed_silent(path):
+                    raise Problem('فایل ویدیو یا صدای اون قابل خواندن نیست.')
                 return path.rename(path.with_name('silent.mp4'))
             if codec!='aac':
                 space(folder,path.stat().st_size)
@@ -335,6 +410,7 @@ def fetch(url,folder,choice,blocked=None):
         concurrent_fragment_downloads=2,skip_unavailable_fragments=False,
         hls_prefer_native=True,fixup='never',progress_hooks=[progress],
         enable_file_urls=False,proxy="",format='bv*')
+    options['js_runtimes']={'deno':{'path':DENO}} if DENO else {}
     with yt_dlp.YoutubeDL(options) as y:
         try:
             if album:
@@ -371,12 +447,13 @@ def fetch(url,folder,choice,blocked=None):
             candidates=[pair for pair in candidates if tuple(f.get('url') for f in pair) not in blocked]
             if not candidates:
                 raise Problem('HTTP 403 • سایت فایل رو رد کرد و صفحه لینک تازه‌ای برای همین کیفیت نداد.')
+        silent=None
         missing_audio=False
         for pair in candidates[:4]:
             attempted.add(tuple(f.get('url') for f in pair))
             space(folder,sum(map(size,pair))*len(pair))
             for p in Path(folder).iterdir():
-                if p.is_file():
+                if p.is_file() and p!=silent:
                     p.unlink()
             paths=[]
             try:
@@ -385,16 +462,26 @@ def fetch(url,folder,choice,blocked=None):
                     if not re.fullmatch('[a-z0-9]{1,8}',ext):
                         raise Problem('پسوند ناشناخته.')
                     path=Path(folder)/('part%d.'%i+ext)
-                    if not y.dl(str(path),f.copy())[0] or not path.is_file():
+                    stream=f.copy()
+                    headers={**(info.get('http_headers') or {}),**(f.get('http_headers') or {})}
+                    if headers:
+                        stream['http_headers']={k:v for k,v in headers.items() if k.lower() not in ('authorization','cookie','proxy-authorization')}
+                    if not y.dl(str(path),stream)[0] or not path.is_file():
                         raise Problem('دریافت ویدیو کامل نشد.')
                     paths.append(path)
                 if sum(p.stat().st_size for p in paths)>LIMIT:
                     continue
                 if len(paths)==1:
-                    if pair[0].get('acodec')=='none':
-                        return paths[0]  # explicitly labelled silent
+                    if album and paths[0].suffix=='.gif':
+                        from PIL import Image
+                        with Image.open(paths[0]) as image:
+                            if image.format=='GIF' and image.is_animated:
+                                return paths[0]
+                        continue
                     codec=audio_codec(paths[0])
                     if not codec:
+                        if silent is None and (album or pair[0].get('acodec')=='none') and confirmed_silent(paths[0]):
+                            silent=paths[0].rename(Path(folder)/('silent'+paths[0].suffix))
                         missing_audio=True
                         continue
                     if codec=='aac' and paths[0].suffix=='.mp4' and not pair[0]['protocol'].startswith('m3u8'):
@@ -412,13 +499,15 @@ def fetch(url,folder,choice,blocked=None):
                 continue
             except (TooBig,subprocess.CalledProcessError,subprocess.TimeoutExpired):
                 continue
+        if silent is not None:
+            return silent
         if denied:
             if '403' in denied and not blocked:
                 for leftover in Path(folder).iterdir():
                     if leftover.is_file():
                         leftover.unlink()
                 return fetch(url,folder,requested,attempted)
-            raise Problem(denied)
+            raise Problem('دریافت فایل • '+denied)
         if missing_audio:
             raise Problem('صدای این کیفیت قابل دریافت نبود. کیفیت دیگه‌ای رو امتحان کن.')
         raise Problem('دریافت یا ترکیب صدا و تصویر ناموفق بود. کیفیت دیگه‌ای رو امتحان کن.')
@@ -432,7 +521,7 @@ def page_info(y,url):
         msg=str(err).lower()
         reason=page_error(url,msg)
         if reason:
-            raise Problem(reason)
+            raise Problem('دریافت صفحه یا اطلاعات پخش • '+reason)
         if any(reason in msg for reason in ('drm','403','401','429','private','login','sign in','age verification','removed','paid','geo restricted')):
             raise
         if not any(reason in msg for reason in ('unsupported url','no video','unable to extract','no formats','requested format','no playable')):
@@ -455,9 +544,15 @@ def page_info(y,url):
                 if len(page)>=3000000:
                     break
             base=r.url
-        sources=public_player(page.decode('utf8','replace'),base)
+        markup=page.decode('utf8','replace')
+        if re.search(r'<title[^>]*>\s*(just a moment|access denied|verify your age|human verification)',markup,re.I):
+            raise Problem('سایت به جای ویدیو، صفحهٔ محدودیت یا تأیید نشون داد.')
+        sources=public_player(markup,base)
         if sources:
             return {'formats':sources}
+        embedded=embedded_info(y,markup,base)
+        if embedded:
+            return embedded
         markup=html.unescape(page.decode('utf8','replace')).replace(r'\/','/').replace(r'\u002F','/').replace(r'\u0026','&')
         pattern=r"""(?ix)(?:["']?\b(?:contentUrl|video_url|video_alt_url\d*|videoUrl|file|src|videoSrc|source|url|(?:360|480|720|1080|1440|2160)p)["']?\s*[:=]\s*|property=["']og:video(?::url|:secure_url)?["']\s+content=)["']([^"'<>\s]{1,3500}?\.(?:mp4|webm|m3u8)(?:\?[^"'<>\s]*)?)["']"""
         formats=[]
@@ -485,6 +580,15 @@ def page_info(y,url):
 
 def input_args(p):
     return ['-protocol_whitelist','file','-format_whitelist','mov,matroska,webm,aac,mp3,ogg,mpegts,flv,mpeg,avi','-i',str(p)]
+
+def confirmed_silent(path):
+    if not FF:
+        return False
+    result=subprocess.run([FF,'-nostdin','-hide_banner','-xerror',*input_args(path),
+        '-map','0:V:0','-frames:v','1','-f','null','-'],
+        stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=45)
+    return (result.returncode==0 and b'Audio:' not in result.stderr
+            and re.search(rb'frame=\s*[1-9]',result.stderr) is not None)
 
 def audio_codec(p):
     if not FF:
@@ -539,7 +643,7 @@ load_dotenv(Path(__file__).with_name('.env'), interpolate=False)
 TOKEN = os.getenv('BOT_TOKEN', '').strip()
 OWNER = os.getenv('OWNER_ID', '').strip()
 import time
-status = {"connection":"starting","version":10}
+status = {"connection":"starting","version":12}
 child=None
 cache={}
 session=requests.Session()
@@ -610,7 +714,7 @@ pending=deque()
 gate=threading.Condition()
 active=None
 menus=OrderedDict()
-HELP='لینک عمومی فایل یا پست مجاز رو بفرست. هر بار تا ۳ لینک.\nعکس و ویدیو با انتخاب کیفیت • فایل بزرگ به صورت قطعات ۴۵ مگابایتی\n/status وضعیت من\n/cancel لغو کار جاری من\n/clear پاک کردن صف من\n/id شناسه من'
+HELP='لینک عمومی فایل یا پست مجاز رو بفرست. هر بار تا ۳ لینک.\nعکس و ویدیو با انتخاب کیفیت • فایل بزرگ به صورت قطعات ۴۵ مگابایتی\n/check بررسی نصب\n/status وضعیت من\n/cancel لغو کار جاری من\n/clear پاک کردن صف من\n/id شناسه من'
 
 def ui(method, **data):
     try:
@@ -684,9 +788,12 @@ def upload(job,path):
     check(job)
     update_note(job,f'⬆️ ارسال • {total/1e6:.1f} MB',True)
     job['sending']=True
-    for tag in (['video','document'] if path.suffix=='.mp4' else ['document']):
+    for tag in (['video','document'] if path.suffix=='.mp4' and path.stem!='silent' else ['document']):
         with path.open('rb') as stream:
-            result=send(tag,{'chat_id':uid},{tag:('media'+path.suffix,stream)})
+            params={'chat_id':uid}
+            if tag=='document':
+                params['disable_content_type_detection']='true'
+            result=send(tag,params,{tag:('media'+path.suffix,stream)})
         if result:
             fid=result.get(tag,{}).get('file_id')
             if fid:
@@ -713,8 +820,8 @@ def process(job):
         if isinstance(result,dict):
             show_menu(job,result)
             return
-        if result.name=='silent.mp4':
-            tell(uid,'تو فایل مستقیم صدای قابل پخش پیدا نشد. برای انتخاب نسخهٔ صدادار، لینک صفحهٔ پست رو بفرست.')
+        if result.stem=='silent':
+            tell(uid,'این نسخه ترک صوتی نداره. فایل اصلی رو بدون تبدیل می‌فرستم.')
         upload(job,result)
         update_note(job,f'✅ ارسال شد • {result.stat().st_size/1e6:.1f} MB',True)
 
@@ -791,7 +898,9 @@ def handle(update):
     if cb:
         return ui('answerCallbackQuery',callback_query_id=cb['id'],text=click(uid,cb))
     if text in ('/start','/help'):
-        return tell(uid,'نسخه ۱۰\n'+HELP)
+        return tell(uid,'نسخه ۱۲\n'+HELP)
+    if text=='/check':
+        return tell(uid,diagnostics())
     if text=='/cancel':
         return tell(uid,stop(uid))
     if text=='/clear':
@@ -852,7 +961,7 @@ def poll():
                 time.sleep(12)
 
 if __name__=='__main__':
-    print('SkyHost V10 worker starting',flush=True)
+    print('SkyHost V12 worker starting',flush=True)
     if not OWNER:
         print('OWNER_ID missing: only /start and /id available',flush=True)
     threading.Thread(target=consume,daemon=True).start()
