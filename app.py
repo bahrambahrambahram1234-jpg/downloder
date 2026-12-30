@@ -3,11 +3,17 @@ import socket, ipaddress, hashlib, contextlib, shutil
 from pathlib import Path
 from urllib.parse import urlsplit, urljoin
 import requests
-from flask import Flask
+from collections import deque
+import signal, secrets
 from dotenv import load_dotenv
 
-LIMIT = 45_000_000
+LIMIT = 3_000_000_000
+PART=45_000_000
 DIRECT = set('mp4 mov webm mkv avi m4v jpg jpeg png gif webp pdf zip rar 7z gz txt csv docx xlsx pptx epub'.split())
+
+DIRECT.update('flv mpg mpeg 3gp ts mts m2ts ogv wmv mxf vob divx avif bmp tif tiff heic heif jxl svg ico psd raw dng mp3 ogg oga opus aac flac wav m4a wma aiff alac amr mid mka srt vtt ass sub tar bz2 xz rar tgz zst doc ppt xls odt ods odp rtf md log xml json yaml yml mobi azw3 cbz cbr ttf otf woff woff2 stl obj blend'.split())
+VIDEOS=set('mp4 mov webm mkv avi m4v flv mpg mpeg 3gp ts mts m2ts ogv wmv mxf vob divx'.split())
+IMAGES=set('jpg jpeg png webp gif avif bmp tif tiff ico'.split())
 
 def classify(url):
     try:
@@ -57,12 +63,17 @@ def direct(url, ext, folder):
         r.raise_for_status()
         if r.headers.get('Content-Type','').lower().startswith('text/html'):
             raise Problem('لینک به صفحهٔ وب رسید. لینک مستقیم فایل رو بفرست.')
-        if int(r.headers.get('Content-Length') or 0)>LIMIT:
-            raise Problem('حجم فایل بالای ۴۵ مگابایته.')
+        cap=PART if ext in IMAGES else LIMIT
+        total=int(r.headers.get('Content-Length') or 0)
+        if total>cap:
+            raise Problem('حجم فایل از سقف این نوع فایل بیشتره.')
+        space(folder,total)
+        if total>LIMIT:
+            raise Problem('حجم فایل بالای ۳ گیگابایته.')
         with path.open('wb') as out:
             for chunk in r.iter_content(131072):
-                if out.tell()+len(chunk)>LIMIT:
-                    raise Problem('حجم فایل بالای ۴۵ مگابایته.')
+                if out.tell()+len(chunk)>cap:
+                    raise Problem('حجم فایل بالای ۳ گیگابایته.')
                 out.write(chunk)
     return path
 
@@ -114,6 +125,8 @@ def choices(formats,mux):
             continue
         if v.get('acodec')!='none':
             pairs.append([v])
+        elif not any(f.get('acodec')!='none' for f in formats):
+            pairs.append([v])
         elif mux and v['protocol']=='https':
             a=next((x for x in audios if size(x)+size(v)<=LIMIT-100000),None)
             if a:
@@ -124,20 +137,74 @@ def choices(formats,mux):
         return (w*h,max(w,h),f.get('fps') or 0,f.get('vbr') or f.get('tbr') or 0,len(pair)==1)
     return sorted(pairs,key=quality,reverse=True)
 
-def fetch(url,folder):
+def photo_options(path,choice):
+    from PIL import Image,ImageOps
+    with Image.open(path) as image:
+        w,h=image.size
+        if image.getexif().get(274,1) in (5,6,7,8):
+            w,h=h,w
+        ext={'JPEG':'jpg','WEBP':'webp','GIF':'gif','PNG':'png','AVIF':'avif','BMP':'bmp','TIFF':'tiff','ICO':'ico'}.get(image.format,'img')
+        options={'original':f'اصلی • {w}×{h}'}
+        if w*h<=20000000 and not getattr(image,'is_animated',False):
+            for edge in (2160,1440,1080,720,480):
+                if edge>=max(w,h):
+                    continue
+                tw=max(1,round(w*edge/max(w,h)))
+                th=max(1,round(h*edge/max(w,h)))
+                options[str(edge)]=f'JPEG • {tw}×{th}'
+                if choice==str(edge):
+                    out=path.with_name('resized.jpg')
+                    image.draft('RGB',(min(tw,th),min(tw,th)))
+                    im=ImageOps.exif_transpose(image)
+                    im.thumbnail((tw,th),Image.Resampling.LANCZOS)
+                    im.convert('RGB').save(out,quality=94)
+                    return out
+    if choice=='original':
+        return path.rename(path.with_name('photo.'+ext))
+    if choice:
+        raise Problem('اندازه تغییر کرده. دوباره لینک رو بفرست.')
+    return {'menu':options,'title':'📷 اندازه عکس • گزینه‌های کوچک‌تر از فایل اصلی ساخته می‌شن.'}
+
+def video_options(pairs):
+    found={}
+    for pair in pairs:
+        f=pair[0]
+        w,h=f.get('width'),f.get('height')
+        fps=f.get('fps') or 0
+        if not w and not h and found:
+            continue
+        key=f'{w or 0}x{h or 0}x{int(fps)}'
+        if key in found:
+            continue
+        label=f'{w or "?"}×{h or "?"}' if w or h else 'کیفیت منبع'
+        if len(pair)==1 and f.get('acodec')=='none':
+            label+=' • بی‌صدا'
+        if fps>30:
+            label+=f' • {int(fps)}fps'
+        if all(size(x) for x in pair):
+            label+=f' • ~{sum(map(size,pair))/1e6:.1f} MB'
+        found[key]=(label,pair)
+    return found
+
+def space(folder,n):
+    if shutil.disk_usage(folder).free < n+64_000_000:
+        raise Problem('فضای موقت هاست کافی نیست؛ کیفیت پایین‌تر رو انتخاب کن.')
+
+def fetch(url,folder,choice):
     kind=classify(url)
     if not kind:
         raise Problem('لینک HTTPS معتبر بفرست.')
     if kind!='social':
+        if kind in IMAGES:
+            return photo_options(direct(url,kind,folder),choice)
+        if kind in VIDEOS and not choice:
+            return {'menu':{'source':'کیفیت اصلی'},'title':'🎬 فایل مستقیم فقط یک نسخه داره.'}
         return direct(url,kind,folder)
     if urlsplit(url).hostname=='pin.it':
         url=pin_url(url)
     host=urlsplit(url).hostname
     photo=host.endswith(('.pinterest.com','.instagram.com')) or host in ('pinterest.com','instagram.com')
     import yt_dlp
-    from yt_dlp.extractor import gen_extractor_classes
-    if not any(ie.ie_key()!='Generic' and ie.suitable(url) for ie in gen_extractor_classes()):
-        raise Problem('لینک خود پست یا فایل مستقیم رو بفرست.')
     def progress(d):
         if max(d.get('downloaded_bytes') or 0,d.get('total_bytes') or 0)>LIMIT:
             raise TooBig()
@@ -146,26 +213,32 @@ def fetch(url,folder):
         socket_timeout=10,retries=1,fragment_retries=1,extractor_retries=1,
         concurrent_fragment_downloads=2,skip_unavailable_fragments=False,
         hls_prefer_native=True,fixup='never',progress_hooks=[progress],
-        allowed_extractors=['default','-generic'],format='bv*')
+        enable_file_urls=False,proxy="",format='bv*')
     with yt_dlp.YoutubeDL(options) as y:
         try:
             info=y.extract_info(url,download=False)
         except yt_dlp.utils.DownloadError:
             if photo:
-                return pin_image(url,folder)
+                return photo_options(pin_image(url,folder),choice)
             raise
         if info.get('entries') is not None:
             info=next(iter(info['entries']),None)
         if not info:
             if photo:
-                return pin_image(url,folder)
+                return photo_options(pin_image(url,folder),choice)
             raise Problem('پست قابل دریافت نیست.')
         if info.get('is_live'):
             raise Problem('پخش زنده پشتیبانی نمی‌شه.')
         pairs=choices(info.get('formats') or [info],bool(FF))
         if not pairs:
-            raise Problem('نسخه با صدا زیر ۴۵ مگابایت پیدا نشد.')
-        for pair in pairs:
+            raise Problem('نسخه مناسب زیر ۳ گیگابایت پیدا نشد.')
+        found=video_options(pairs)
+        if not choice:
+            return {'menu':{k:v[0] for k,v in found.items()},'title':'🎬 کیفیت رو انتخاب کن. فایل بالای ۴۵ مگابایت چندقسمتی فرستاده می‌شه.'}
+        if choice not in found:
+            raise Problem('این کیفیت دیگه در دسترس نیست. لینک رو مجدد بفرست.')
+        for pair in [found[choice][1]]:
+            space(folder,sum(map(size,pair))*len(pair))
             for p in Path(folder).iterdir():
                 if p.is_file():
                     p.unlink()
@@ -184,12 +257,13 @@ def fetch(url,folder):
                 if len(paths)==1:
                     return paths[0]
                 out=Path(folder)/'clip.mp4'
+                space(folder,sum(p.stat().st_size for p in paths))
                 mux_local(paths,out)
                 if out.exists() and 0<out.stat().st_size<=LIMIT:
                     return out
             except (TooBig,subprocess.CalledProcessError,subprocess.TimeoutExpired):
                 continue
-        raise Problem('نسخه قابل ارسال با صدا تا ۴۵ مگابایت پیدا نشد.')
+        raise Problem('نسخه قابل ارسال با صدا تا ۳ گیگابایت پیدا نشد.')
 
 FF=None
 def mux_local(paths,out):
@@ -197,7 +271,7 @@ def mux_local(paths,out):
     for p in paths:
         args.extend(['-protocol_whitelist','file','-format_whitelist','mov,matroska,webm,aac,mp3,ogg','-i',str(p)])
     subprocess.run(args+['-map','0:v:0','-map','1:a:0','-c','copy',str(out)],
-                   check=True,timeout=18,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                   check=True,timeout=240,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
 def worker():
     global FF
@@ -211,16 +285,16 @@ def worker():
     protect()
     for line in sys.stdin:
         try:
-            url,folder=json.loads(line)
+            url,folder,choice=json.loads(line)
             with open(os.devnull,'w') as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-                path=fetch(url,folder)
-            result={'name':path.name}
+                path=fetch(url,folder,choice)
+            result=path if isinstance(path,dict) else {'name':path.name}
         except Problem as e:
             result={'error':str(e)}
         except Exception as e:
             msg=str(e).lower()
             reason='دریافت فایل ممکن نشد. لینک مستقیم همون پست رو امتحان کن.'
-            for key,label in [('no video','ویدیویی پیدا نشد.'),('429','محدودیت تعداد درخواست‌ها.'),('403','سایت دسترسی رو رد کرد.'),('login','سایت دسترسی بدون ورود نداد.'),('sign in','سایت تأیید ورود می‌خواد.'),('format','فرمت مناسب با سقف ۴۵ مگابایت پیدا نشد.'),('timed out','اتصال به سایت طول کشید.'),('unsupported','این لینک پشتیبانی نمی‌شه.'),('non-public','آدرس غیرعمومی مجاز نیست.')]:
+            for key,label in [('no video','ویدیویی پیدا نشد.'),('429','محدودیت تعداد درخواست‌ها.'),('403','سایت دسترسی رو رد کرد.'),('login','سایت دسترسی بدون ورود نداد.'),('sign in','سایت تأیید ورود می‌خواد.'),('format','فرمت مناسب با سقف ۳ گیگابایت پیدا نشد.'),('timed out','اتصال به سایت طول کشید.'),('unsupported','ویدیوی عمومی قابل دریافت پیدا نشد. لینک مستقیم فایل رو امتحان کن.'),('non-public','آدرس غیرعمومی مجاز نیست.')]:
                 if key in msg:
                     reason=label
                     break
@@ -232,40 +306,66 @@ if __name__=='__main__' and sys.argv[1:]==['--worker']:
     sys.exit()
 
 load_dotenv(Path(__file__).with_name('.env'), interpolate=False)
-app = Flask(__name__, static_folder=None)
-app.config['MAX_CONTENT_LENGTH'] = 512000
+
 TOKEN = os.getenv('BOT_TOKEN', '').strip()
 OWNER = os.getenv('OWNER_ID', '').strip()
 import time
-status = {"connection":"starting","version":5}
+status = {"connection":"starting","version":8}
 child=None
 cache={}
 session=requests.Session()
 
-def download(url,folder):
+def download(url,folder,job):
     global child
     if child is None or child.poll() is not None:
         env={k:v for k,v in os.environ.items() if k in ('PATH','LANG','VIRTUAL_ENV','PYTHONPATH','HOME')}
         child=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'--worker'],
-            env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
-    child.stdin.write(json.dumps([url,folder])+'\n')
-    child.stdin.flush()
-    if not select.select([child.stdout],[],[],90)[0]:
-        child.kill()
+            env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,start_new_session=True)
+    try:
+        child.stdin.write(json.dumps([url,folder,job["choice"]])+'\n')
+        child.stdin.flush()
+        start=last=time.monotonic()
+        while not select.select([child.stdout],[],[],0.4)[0]:
+            if job['cancel']:
+                raise Problem('لغو شد.')
+            now=time.monotonic()
+            if now-start>3600:
+                raise Problem('زمان دانلود بیشتر از یک ساعت شد.')
+            if now-last>=6:
+                last=now
+                try:
+                    n=sum(p.stat().st_size for p in Path(folder).iterdir() if p.is_file())
+                except OSError:
+                    continue
+                update_note(job, f'⬇️ دریافت • {n/1e6:.1f} مگابایت' if n else '🔎 بررسی کیفیت‌های موجود…')
+        data=json.loads(child.stdout.readline())
+    except Exception:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid,signal.SIGKILL)
         child.wait()
-        raise Problem('دانلود بیشتر از ۹۰ ثانیه طول کشید.')
-    data=json.loads(child.stdout.readline())
+        child=None
+        raise
     if 'error' in data:
         raise Problem(data['error'])
+    if 'menu' in data:
+        return data
     path=Path(folder)/Path(data['name']).name
     if not 0<path.stat().st_size<=LIMIT:
-        raise Problem('فایل خالی یا بیشتر از ۴۵ مگابایته.')
+        raise Problem('فایل خالی یا بیشتر از ۳ گیگابایته.')
     return path
 
 def send(kind, data, files=None):
     try:
         resp=session.post(f'https://api.telegram.org/bot{TOKEN}/send{kind.title()}',
-                          data=data,files=files,timeout=(8,65),allow_redirects=False)
+                          data=data,files=files,timeout=(10,180),allow_redirects=False)
+        if resp.status_code==429:
+            delay=resp.json().get('parameters',{}).get('retry_after',3)
+            if 0<delay<=60:
+                time.sleep(delay+1)
+                if files:
+                    for _,stream in files.values():
+                        stream.seek(0)
+                resp=session.post(f'https://api.telegram.org/bot{TOKEN}/send{kind.title()}',data=data,files=files,timeout=(10,180),allow_redirects=False)
         if resp.status_code==400:
             return None
         if resp.status_code!=200:
@@ -274,98 +374,218 @@ def send(kind, data, files=None):
     except requests.RequestException:
         raise Problem('اتصال به تلگرام هنگام ارسال قطع شد.')
 
-def process(uid,url,kind,lock):
-    with lock:
-        t=time.monotonic()
-        key=hashlib.sha256(url.encode()).digest()
+import io
+from collections import OrderedDict
+FRIENDS={x.strip() for x in os.getenv('FRIEND_IDS','').split(',') if x.strip().isdigit()}
+pending=deque()
+gate=threading.Condition()
+active=None
+menus=OrderedDict()
+HELP='لینک عمومی فایل یا پست مجاز رو بفرست. هر بار تا ۳ لینک.\nعکس و ویدیو با انتخاب کیفیت • فایل بزرگ به صورت قطعات ۴۵ مگابایتی\n/status وضعیت من\n/cancel لغو کار جاری من\n/clear پاک کردن صف من\n/id شناسه من'
+
+def ui(method, **data):
+    try:
+        r=requests.post(f'https://api.telegram.org/bot{TOKEN}/{method}',json=data,timeout=(3,6),allow_redirects=False)
+        if r.status_code==200:
+            return r.json().get('result')
+        print(method,'HTTP',r.status_code,flush=True)
+    except (ValueError,requests.RequestException):
+        print(method,'network error',flush=True)
+
+def tell(uid,text):
+    return ui('sendMessage',chat_id=uid,text=text)
+
+def btn(label,key,color='primary'):
+    return dict(text=label,callback_data=key,style=color)
+
+def note(job,text,rows):
+    job['label']=text
+    args=dict(chat_id=job['uid'],text=text,reply_markup={'inline_keyboard':rows})
+    if job.get('mid'):
+        if ui('editMessageText',message_id=job['mid'],**args):
+            return
+        if not rows or len(rows)>1:
+            job.pop('mid',None)
+        else:
+            return
+    result=ui('sendMessage',**args)
+    if result:
+        job['mid']=result['message_id']
+
+def update_note(job,text,final=False):
+    if text==job['label'] and job.get('mid'):
+        return
+    note(job,text,[] if final else [[btn('لغو','stop:'+job['id'],'danger')]])
+
+def show_menu(job,info):
+    rows=[]
+    key=job['id']
+    with gate:
+        while len(menus)>=40:
+            menus.popitem(last=False)
+        menus[key]=(time.monotonic(),job['uid'],job['url'],list(info['menu']))
+    for i,label in enumerate(info['menu'].values()):
+        rows.append([btn(('⭐ ' if i==0 else '')+label,f'pick:{key}:{i}','primary' if i else 'success')])
+    rows.append([btn('انصراف','drop:'+key,'danger')])
+    note(job,info['title'],rows)
+
+def check(job):
+    if job['cancel']:
+        raise Problem('لغو شد. قسمت‌های قبلی اگر ارسال شده باشن ناقصن.')
+
+def upload(job,path):
+    uid=job['uid']
+    total=path.stat().st_size
+    n=(total+PART-1)//PART
+    if n>1:
+        base='media-'+job['id']+path.suffix
+        tell(uid,f'📦 {n} قسمت • همه رو در یک پوشه ذخیره کن. در 7-Zip روی فایل .001 گزینه Combine files رو بزن. قسمت‌ها به تنهایی قابل پخش نیستن.')
+        with path.open('rb') as f:
+            for i in range(1,n+1):
+                check(job)
+                if i==1 or i%4==0:
+                    update_note(job,f'⬆️ ارسال بخش {i} از {n}')
+                with io.BytesIO(f.read(PART)) as part:
+                    result=send('document',{'chat_id':uid,'caption':f'{i}/{n}'},{'document':(f'{base}.{i:03}',part)})
+                if not result:
+                    raise Problem(f'ارسال بخش {i} ناموفق بود. مجموعه ناقصه.')
+                if i<n:
+                    time.sleep(1.1)
+        return
+    check(job)
+    update_note(job,f'⬆️ ارسال • {total/1e6:.1f} MB',True)
+    job['sending']=True
+    for tag in (['video','document'] if path.suffix=='.mp4' else ['document']):
+        with path.open('rb') as stream:
+            result=send(tag,{'chat_id':uid},{tag:('media'+path.suffix,stream)})
+        if result:
+            fid=result.get(tag,{}).get('file_id')
+            if fid:
+                if len(cache)>=128:
+                    cache.pop(next(iter(cache)))
+                cache[job['key']]=(tag,fid)
+            return
+    raise Problem('تلگرام فایل رو نپذیرفت.')
+
+def process(job):
+    uid=job['uid']
+    if job['key'] in cache:
+        tag,fid=cache[job['key']]
+        if send(tag,{'chat_id':uid,tag:fid}):
+            if job.get('mid'):
+                update_note(job,'✅ ارسال شد.',True)
+            return
+        cache.pop(job['key'],None)
+    update_note(job,'🔎 بررسی لینک…' if not job['choice'] else '⬇️ آماده‌سازی دانلود…')
+    with tempfile.TemporaryDirectory() as folder:
+        check(job)
+        result=download(job['url'],folder,job)
+        check(job)
+        if isinstance(result,dict):
+            show_menu(job,result)
+            return
+        upload(job,result)
+        update_note(job,f'✅ ارسال شد • {result.stat().st_size/1e6:.1f} MB',True)
+
+def consume():
+    global active
+    while True:
+        with gate:
+            gate.wait_for(lambda:bool(pending))
+            active=job=pending.popleft()
         try:
-            if key in cache:
-                media,fid=cache[key]
-                if send(media,{'chat_id':uid,media:fid}):
-                    return
-                cache.pop(key)
-            threading.Thread(target=action,args=(uid,),daemon=True).start()
-            with tempfile.TemporaryDirectory() as folder:
-                path=download(url,folder)
-                mid=time.monotonic()
-                media={'.mp4':'video'}.get(path.suffix,'document')
-                for tag in dict.fromkeys([media,'document']):
-                    with path.open('rb') as stream:
-                        result=send(tag,{'chat_id':uid},{tag:(path.name,stream)})
-                    if result:
-                        obj=result.get(tag)
-                        if isinstance(obj,list):
-                            obj=obj[-1]
-                        if obj and 'file_id' in obj:
-                            if len(cache)>=128:
-                                cache.pop(next(iter(cache)))
-                            cache[key]=(tag,obj['file_id'])
-                        print('fetch %.1fs upload %.1fs'%(mid-t,time.monotonic()-mid),flush=True)
-                        return
-                raise Problem('تلگرام فایل رو نپذیرفت.')
-        except Problem as e:
-            tell(uid,str(e))
+            process(job)
         except Exception as e:
-            tell(uid,'خطای پردازش '+type(e).__name__)
+            text=str(e) if isinstance(e,Problem) else 'خطای اجرا '+type(e).__name__
+            update_note(job,text,True)
+        finally:
+            with gate:
+                active=None
 
-def action(uid):
-    try:
-        requests.post(f'https://api.telegram.org/bot{TOKEN}/sendChatAction',
-            data={'chat_id':uid,'action':'upload_video'},timeout=4,allow_redirects=False)
-    except requests.RequestException:
-        pass
+def enqueue(uid,url,choice='',mid=None):
+    key=hashlib.sha256(json.dumps([uid,url,choice]).encode()).digest()
+    with gate:
+        mine=[j for j in list(pending)+([active] if active else []) if j['uid']==uid]
+        if len(mine)>=3 or any(j['key']==key for j in mine):
+            return False
+        pending.append(dict(uid=uid,url=url,key=key,choice=choice,mid=mid,id=secrets.token_hex(5),
+                            cancel=False,sending=False,label='آماده‌سازی'))
+        gate.notify()
+        return True
 
-def api(method, data, files=None, timeout=8):
-    try:
-        r = requests.post(f'https://api.telegram.org/bot{TOKEN}/{method}',
-                          data=data, files=files, timeout=timeout, allow_redirects=False)
-        if r.ok and r.json().get('ok'):
-            return True
-        print(method, 'HTTP', r.status_code, flush=True)
-    except (requests.RequestException, ValueError):
-        print(method, 'network error', flush=True)
-    return False
+def stop(uid,key=None):
+    with gate:
+        if not active or active['uid']!=uid or (key and active['id']!=key):
+            return 'دانلود فعالی نداری.'
+        if active['sending']:
+            return 'ارسال فایل شروع شده.'
+        active['cancel']=True
+        return 'در حال لغو…'
 
-def tell(uid, text):
-    ok = api('sendMessage', {'chat_id':uid, 'text':text})
-    status['reply'] = 'sent' if ok else 'failed'
-    return ok
-
-@app.get('/')
-def index():
-    return dict(status), 200, {'Cache-Control':'no-store'}
+def click(uid,cb):
+    parts=cb.get('data','').split(':')
+    if len(parts)<2:
+        return 'گزینه نامعتبر'
+    cmd,key=parts[:2]
+    if cmd=='stop':
+        return stop(uid,key)
+    mid=cb['message']['message_id']
+    with gate:
+        item=menus.get(key)
+        if not item or item[1]!=uid or time.monotonic()-item[0]>900:
+            return 'منو منقضی شده. دوباره لینک رو بفرست.'
+        if cmd=='pick' and len(parts)==3 and parts[2].isdigit() and int(parts[2])<len(item[3]):
+            if not enqueue(uid,item[2],item[3][int(parts[2])],mid):
+                return 'درخواست تکراری یا صف پره.'
+        elif cmd!='drop':
+            return 'گزینه نامعتبر'
+        del menus[key]
+    if cmd=='drop':
+        ui('editMessageText',chat_id=uid,message_id=mid,text='لغو شد.')
+    return 'لغو شد' if cmd=='drop' else 'در صف قرار گرفت'
 
 def handle(update):
-    msg = update.get('message',{})
-    uid = str(msg.get('from',{}).get('id',''))
+    cb=update.get('callback_query')
+    msg=cb.get('message',{}) if cb else update.get('message',{})
+    uid=str((cb or msg).get('from',{}).get('id',''))
     if not uid.isdigit() or msg.get('chat',{}).get('type')!='private':
-        return '',200
-    text = msg.get('text','').strip()
-    if text in ('/start','/id'):
-        tell(uid, 'شناسه تلگرام شما: '+uid+'\n'+('لینک عمومی عکس، ویدیو یا فایل مجاز رو بفرست. بالاترین کیفیت قابل ارسال تا ۴۵ مگابایت انتخاب می‌شه.' if uid==OWNER else 'ربات در حالت تست خصوصی است.'))
-    elif uid==OWNER:
-        match=re.search(r'https://[^\s<>]+',text)
-        if match:
-            text=match.group().rstrip('.,،!؟)')
-        kind = classify(text)
-        if not kind:
-            tell(uid,'لینک HTTPS خود پست یا فایل رو بفرست.')
-        else:
-            lock = open(Path(tempfile.gettempdir()) / 'antbot.busy','a')
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                lock.close()
-                tell(uid,'درخواست قبلی هنوز تموم نشده.')
-            else:
-                threading.Thread(target=process,args=(uid,text,kind,lock),daemon=True).start()
-    return '',200
-
+        return
+    text=(msg.get('text') or msg.get('caption') or '').strip()
+    if not cb and text=='/id':
+        return tell(uid,'شناسه عددی شما '+uid)
+    if uid!=OWNER and uid not in FRIENDS:
+        if not cb and text=='/start':
+            tell(uid,'ربات خصوصی است. شناسه شما '+uid)
+        return
+    if cb:
+        return ui('answerCallbackQuery',callback_query_id=cb['id'],text=click(uid,cb))
+    if text in ('/start','/help'):
+        return tell(uid,'نسخه ۸\n'+HELP)
+    if text=='/cancel':
+        return tell(uid,stop(uid))
+    if text=='/clear':
+        with gate:
+            for job in list(pending):
+                if job['uid']==uid:
+                    pending.remove(job)
+        return tell(uid,'صف انتظار شما پاک شد.')
+    if text=='/status':
+        with gate:
+            label=active['label'] if active and active['uid']==uid else 'دانلود فعالی نداری.'
+            count=sum(j['uid']==uid for j in pending)
+        return tell(uid,label+f'\nدر انتظار • {count}')
+    links=[u.rstrip('.,،!؟)') for u in re.findall(r'https://[^\s<>]+',text)]
+    if not links:
+        return tell(uid,HELP)
+    added=sum(bool(classify(u)) and enqueue(uid,u) for u in links[:3])
+    if added!=len(links) or added>1:
+        tell(uid,f'{added} درخواست ثبت شد. حداکثر ۳ درخواست غیرتکراری برای هر نفر.')
 def call(method, **params):
     r = requests.post(f'https://api.telegram.org/bot{TOKEN}/{method}',
                       data=params, timeout=(6,38), allow_redirects=False)
     if r.status_code != 200:
         status['connection'] = f'{method} HTTP {r.status_code}'
+        print(status["connection"],flush=True)
         return None
     return r.json()['result']
 
@@ -388,7 +608,7 @@ def poll():
                     print('Telegram connected',flush=True)
                     ready=True
                 status['connection']='polling'
-                batch=call('getUpdates',offset=offset,timeout=22,allowed_updates='["message"]')
+                batch=call('getUpdates',offset=offset,timeout=22,allowed_updates='["message","callback_query"]')
                 if batch is None:
                     time.sleep(15)
                     continue
@@ -397,12 +617,14 @@ def poll():
                     handle(update)
             except Exception as exc:
                 status['connection']=type(exc).__name__
+                print(status["connection"],flush=True)
                 time.sleep(12)
 
 if __name__=='__main__':
-    print('SkyHost worker starting',flush=True)
+    print('SkyHost V8 worker starting',flush=True)
     if not OWNER:
         print('OWNER_ID missing: only /start and /id available',flush=True)
+    threading.Thread(target=consume,daemon=True).start()
     poll()
     print(status['connection'],flush=True)
     sys.exit(1)
