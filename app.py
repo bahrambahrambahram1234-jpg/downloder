@@ -60,6 +60,8 @@ def protect():
 def direct(url, ext, folder):
     path=Path(folder)/('file.'+ext)
     with requests.get(url,stream=True,timeout=(6,16)) as r:
+        if r.status_code==403:
+            raise Problem('HTTP 403 • لینک مستقیم رد شد. لینک صفحهٔ اصلی پست رو بفرست تا ربات لینک فعلی فایل رو بررسی کنه.')
         r.raise_for_status()
         if r.headers.get('Content-Type','').lower().startswith('text/html'):
             raise Problem('لینک به صفحهٔ وب رسید. لینک مستقیم فایل رو بفرست.')
@@ -190,11 +192,118 @@ def space(folder,n):
     if shutil.disk_usage(folder).free < n+64_000_000:
         raise Problem('فضای موقت هاست کافی نیست؛ کیفیت پایین‌تر رو انتخاب کن.')
 
-def fetch(url,folder,choice):
+from html.parser import HTMLParser
+
+def erome_target(url):
+    u=urlsplit(url)
+    if re.fullmatch(r'v\d+\.erome\.com',u.hostname or ''):
+        match=re.fullmatch(r'/\d+/([\w-]+)/([\w-]+)\.mp4',u.path)
+        if match:
+            return 'https://www.erome.com/a/'+match[1],re.sub(r'_\d+p$','',match[2])
+    if u.hostname in ('www.erome.com','erome.com') and u.path.startswith('/a/'):
+        return url,None
+    return None,None
+
+class Album(HTMLParser):
+    def __init__(self,base,target):
+        super().__init__()
+        self.base,self.target,self.clips=base,target,{}
+    def handle_starttag(self,tag,attrs):
+        if tag not in ('video','source'):
+            return
+        d=dict(attrs)
+        raw=d.get('data-src') or d.get('src')
+        if not raw:
+            return
+        src=urljoin(self.base,raw)
+        if classify(src)!='mp4' or not urlsplit(src).hostname.endswith('.erome.com'):
+            return
+        name=Path(urlsplit(src).path).stem
+        key=re.sub(r'_\d+p$','',name)
+        if self.target and self.target!=key:
+            return
+        height=re.search(r'(\d{3,4})p',name+' '+(d.get('label') or ''))
+        self.clips.setdefault(key,{})[src]=dict(url=src,ext='mp4',protocol='https',
+            height=int(height[1]) if height else None,http_headers={'Referer':self.base})
+
+def album_info(page,target,choice):
+    with requests.get(page,timeout=(6,15),stream=True) as response:
+        if response.status_code in (401,403,404,429):
+            raise Problem(f'Erome • صفحهٔ آلبوم در دسترس نیست (HTTP {response.status_code}). لینک اصلی آلبوم عمومی رو بررسی کن.')
+        response.raise_for_status()
+        parser=Album(response.url,target)
+        for i,chunk in enumerate(response.iter_content(65536)):
+            parser.feed(chunk.decode('utf8','replace'))
+            if i>=63:
+                break
+        parser.close()
+    if not parser.clips:
+        raise Problem('Erome • ویدیو در صفحهٔ عمومی آلبوم پیدا نشد. لینک اصلی صفحهٔ /a/ رو بفرست.')
+    items=list(parser.clips.items())
+    if len(items)>1 and not choice:
+        return {'menu':{'clip/'+key:f'🎬 کلیپ {i}' for i,(key,_) in enumerate(items[:40],1)},
+                'title':'کدوم کلیپ آلبوم رو می‌خوای؟'},'', ''
+    _,_,rest=choice.partition('/')
+    key,_,quality=rest.partition('/')
+    key=key or items[0][0]
+    if key not in parser.clips:
+        raise Problem('آلبوم تغییر کرده. لینک رو دوباره بفرست.')
+    return {'formats':list(parser.clips[key].values())},'clip/'+key+'/',quality
+
+def page_error(url,msg):
+    host=urlsplit(url).hostname or ''
+    if host=='youtu.be' or host=='youtube.com' or host.endswith('.youtube.com'):
+        if 'not a bot' in msg or 'not a robot' in msg:
+            return 'YouTube • تأیید انسانی برای این درخواست لازمه. ربات نمی‌تونه انجامش بده.'
+        if 'sign in' in msg or 'login' in msg:
+            return 'YouTube • سایت ورود یا تأیید سن می‌خواد. ربات فقط به ویدیوهای قابل دریافت بدون ورود دسترسی داره.'
+        if 'javascript runtime' in msg or 'challenge solving' in msg:
+            return 'YouTube • اجرای جاوااسکریپت مورد نیاز روی هاست در دسترس نیست.'
+    if '429' in msg:
+        return 'سایت تعداد درخواست‌ها رو محدود کرده (HTTP 429). بعداً امتحان کن.'
+    if '403' in msg:
+        return 'سایت دسترسی هاست رو رد کرد (HTTP 403).'
+    return None
+
+def public_player(markup,base):
+    # Read structured public video sources without running player code.
+    formats={}
+    for m in re.finditer(r'window\.initials\s*=\s*|<script[^>]+application/ld\+json[^>]*>\s*',markup,re.I):
+        try:
+            data,_=json.JSONDecoder().raw_decode(markup,m.end())
+        except (ValueError,RecursionError):
+            continue
+        stack=[(data,'')]
+        while stack:
+            obj,label=stack.pop()
+            if isinstance(obj,list):
+                stack.extend((item,label) for item in obj)
+            elif isinstance(obj,dict):
+                label=str(obj.get('quality') or obj.get('label') or obj.get('height') or label)
+                for k,v in obj.items():
+                    if k.lower() in ('ads','related','trailer','preview','download','recommendations'):
+                        continue
+                    if isinstance(v,(dict,list)):
+                        stack.append((v,label))
+                    elif isinstance(v,str) and (k in ('contentUrl','videoUrl','src','fallback') or
+                        (k=='url' and label) or re.fullmatch(r'\d{3,4}p',k)):
+                        src=urljoin(base,v)
+                        if classify(src) not in ('mp4','webm'):
+                            continue
+                        h=re.search(r'\d{3,4}',label or k)
+                        formats[src]=dict(url=src,protocol='https',ext=classify(src),height=int(h[0]) if h else None,
+                                          http_headers={'Referer':base})
+    return list(formats.values())[:24]
+
+
+def fetch(url,folder,choice,blocked=None):
+    requested=choice
     kind=classify(url)
     if not kind:
         raise Problem('لینک HTTPS معتبر بفرست.')
-    if kind!='social':
+    album,target=erome_target(url)
+    prefix=''
+    if not album and kind!='social':
         if kind in IMAGES:
             return photo_options(direct(url,kind,folder),choice)
         if kind in VIDEOS and not choice:
@@ -228,7 +337,12 @@ def fetch(url,folder,choice):
         enable_file_urls=False,proxy="",format='bv*')
     with yt_dlp.YoutubeDL(options) as y:
         try:
-            info=page_info(y,url)
+            if album:
+                info,prefix,choice=album_info(album,target,choice)
+                if 'menu' in info:
+                    return info
+            else:
+                info=page_info(y,url)
         except yt_dlp.utils.DownloadError:
             if photo:
                 return photo_options(pin_image(url,folder),choice)
@@ -246,13 +360,20 @@ def fetch(url,folder,choice):
             raise Problem('نسخه مناسب زیر ۳ گیگابایت پیدا نشد.')
         found=video_options(pairs)
         if not choice:
-            return {'menu':{k:v[0] for k,v in found.items()},'title':'🎬 کیفیت رو انتخاب کن. فایل بالای ۴۵ مگابایت چندقسمتی فرستاده می‌شه.'}
+            return {'menu':{prefix+k:v[0] for k,v in found.items()},'title':'🎬 کیفیت رو انتخاب کن. فایل بالای ۴۵ مگابایت چندقسمتی فرستاده می‌شه.'}
         if choice not in found:
             raise Problem('این کیفیت دیگه در دسترس نیست. لینک رو مجدد بفرست.')
         candidates=[pair for pair in pairs if choice in video_options([pair])]
         candidates.sort(key=lambda pair: not (len(pair)==2 or pair[0].get('acodec')))
+        attempted=set()
+        denied=None
+        if blocked:
+            candidates=[pair for pair in candidates if tuple(f.get('url') for f in pair) not in blocked]
+            if not candidates:
+                raise Problem('HTTP 403 • سایت فایل رو رد کرد و صفحه لینک تازه‌ای برای همین کیفیت نداد.')
         missing_audio=False
         for pair in candidates[:4]:
+            attempted.add(tuple(f.get('url') for f in pair))
             space(folder,sum(map(size,pair))*len(pair))
             for p in Path(folder).iterdir():
                 if p.is_file():
@@ -283,8 +404,21 @@ def fetch(url,folder,choice):
                 mux_local(paths,out)
                 if out.exists() and 0<out.stat().st_size<=LIMIT and audio_codec(out):
                     return out
-            except (yt_dlp.utils.DownloadError,TooBig,subprocess.CalledProcessError,subprocess.TimeoutExpired):
+            except (yt_dlp.utils.DownloadError,yt_dlp.networking.exceptions.HTTPError) as err:
+                detail=str(err).lower()
+                denied=page_error(url,detail) or denied
+                if denied and '429' in denied:
+                    raise Problem(denied)
                 continue
+            except (TooBig,subprocess.CalledProcessError,subprocess.TimeoutExpired):
+                continue
+        if denied:
+            if '403' in denied and not blocked:
+                for leftover in Path(folder).iterdir():
+                    if leftover.is_file():
+                        leftover.unlink()
+                return fetch(url,folder,requested,attempted)
+            raise Problem(denied)
         if missing_audio:
             raise Problem('صدای این کیفیت قابل دریافت نبود. کیفیت دیگه‌ای رو امتحان کن.')
         raise Problem('دریافت یا ترکیب صدا و تصویر ناموفق بود. کیفیت دیگه‌ای رو امتحان کن.')
@@ -296,6 +430,9 @@ def page_info(y,url):
         return y.extract_info(url,download=False)
     except yt_dlp.utils.DownloadError as err:
         msg=str(err).lower()
+        reason=page_error(url,msg)
+        if reason:
+            raise Problem(reason)
         if any(reason in msg for reason in ('drm','403','401','429','private','login','sign in','age verification','removed','paid','geo restricted')):
             raise
         if not any(reason in msg for reason in ('unsupported url','no video','unable to extract','no formats','requested format','no playable')):
@@ -318,6 +455,9 @@ def page_info(y,url):
                 if len(page)>=3000000:
                     break
             base=r.url
+        sources=public_player(page.decode('utf8','replace'),base)
+        if sources:
+            return {'formats':sources}
         markup=html.unescape(page.decode('utf8','replace')).replace(r'\/','/').replace(r'\u002F','/').replace(r'\u0026','&')
         pattern=r"""(?ix)(?:["']?\b(?:contentUrl|video_url|video_alt_url\d*|videoUrl|file|src|videoSrc|source|url|(?:360|480|720|1080|1440|2160)p)["']?\s*[:=]\s*|property=["']og:video(?::url|:secure_url)?["']\s+content=)["']([^"'<>\s]{1,3500}?\.(?:mp4|webm|m3u8)(?:\?[^"'<>\s]*)?)["']"""
         formats=[]
@@ -399,7 +539,7 @@ load_dotenv(Path(__file__).with_name('.env'), interpolate=False)
 TOKEN = os.getenv('BOT_TOKEN', '').strip()
 OWNER = os.getenv('OWNER_ID', '').strip()
 import time
-status = {"connection":"starting","version":9}
+status = {"connection":"starting","version":10}
 child=None
 cache={}
 session=requests.Session()
@@ -651,7 +791,7 @@ def handle(update):
     if cb:
         return ui('answerCallbackQuery',callback_query_id=cb['id'],text=click(uid,cb))
     if text in ('/start','/help'):
-        return tell(uid,'نسخه ۹\n'+HELP)
+        return tell(uid,'نسخه ۱۰\n'+HELP)
     if text=='/cancel':
         return tell(uid,stop(uid))
     if text=='/clear':
@@ -712,7 +852,7 @@ def poll():
                 time.sleep(12)
 
 if __name__=='__main__':
-    print('SkyHost V9 worker starting',flush=True)
+    print('SkyHost V10 worker starting',flush=True)
     if not OWNER:
         print('OWNER_ID missing: only /start and /id available',flush=True)
     threading.Thread(target=consume,daemon=True).start()
