@@ -37,7 +37,7 @@ def allowed_runtime(exe,argv):
 
 def diagnostics():
     from importlib.metadata import version,PackageNotFoundError
-    lines=['نسخه ۱۲.۱ • بررسی نصب']
+    lines=['نسخه ۱۲.۲ • بررسی نصب']
     for name in ('yt-dlp','yt-dlp-ejs','deno'):
         try:
             lines.append(name+' '+version(name))
@@ -327,15 +327,25 @@ def http_status(msg):
     m=re.search(r'(?i)(?:\bhttp(?: error| status(?: code)?|/\d(?:\.\d)?)?[: ]+|\bstatus(?: code)?[:= ]+|^)(401|403|429)\b',msg.strip())
     return m[1] if m else None
 
+def is_youtube(url):
+    host=urlsplit(url).hostname or ''
+    return host=='youtu.be' or host=='youtube.com' or host.endswith('.youtube.com')
+
 def page_error(url,msg):
     host=urlsplit(url).hostname or ''
-    if host=='youtu.be' or host=='youtube.com' or host.endswith('.youtube.com'):
+    if is_youtube(url):
         if 'not a bot' in msg or 'not a robot' in msg:
             return 'YouTube • تأیید انسانی برای این درخواست لازمه. ربات نمی‌تونه انجامش بده.'
         if 'sign in' in msg or 'login' in msg:
             return 'YouTube • سایت ورود یا تأیید سن می‌خواد. ربات فقط به ویدیوهای قابل دریافت بدون ورود دسترسی داره.'
         if 'javascript runtime' in msg or 'challenge solving' in msg:
             return 'YouTube • اجرای جاوااسکریپت مورد نیاز روی هاست در دسترس نیست.'
+        if 'private video' in msg or 'members-only' in msg or 'age-restricted' in msg:
+            return 'YouTube • ویدیو محدود است و دسترسی عمومی ندارد.'
+        if 'video unavailable' in msg or 'video is unavailable' in msg or 'unavailable' in msg:
+            return 'YouTube • ویدیو برای این درخواست در دسترس نیست. [YT-UNAVAILABLE]'
+        if 'requested format' in msg or 'no formats' in msg:
+            return 'YouTube • فرمت قابل دانلود پیدا نشد. [YT-FORMAT]'
     if http_status(msg)=='429':
         return 'سایت تعداد درخواست‌ها رو محدود کرده (HTTP 429). بعداً امتحان کن.'
     if http_status(msg)=='403':
@@ -421,6 +431,9 @@ def fetch(url,folder,choice,blocked=None):
         concurrent_fragment_downloads=2,skip_unavailable_fragments=False,
         hls_prefer_native=True,fixup='never',progress_hooks=[progress],
         enable_file_urls=False,proxy="",format='bv*')
+    if is_youtube(url):
+        # Allow audio/video combinations during metadata extraction.
+        options['format']='bestvideo*+bestaudio/best' if FF else 'best'
     options['js_runtimes']={'deno':{'path':DENO}} if DENO else {}
     with yt_dlp.YoutubeDL(options) as y:
         try:
@@ -925,7 +938,7 @@ def handle(update):
     if cb:
         return ui('answerCallbackQuery',callback_query_id=cb['id'],text=click(uid,cb))
     if text in ('/start','/help'):
-        return tell(uid,'نسخه ۱۲.۱\n'+HELP)
+        return tell(uid,'نسخه ۱۲.۲\n'+HELP)
     if text=='/check':
         return tell(uid,diagnostics())
     if text=='/cancel':
@@ -988,7 +1001,7 @@ def poll():
                 time.sleep(12)
 
 if __name__=='__main__':
-    print('SkyHost V12.1 worker starting',flush=True)
+    print('SkyHost V12.2 worker starting',flush=True)
     if not OWNER:
         print('OWNER_ID missing: only /start and /id available',flush=True)
     threading.Thread(target=consume,daemon=True).start()
